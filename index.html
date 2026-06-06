@@ -609,6 +609,14 @@ body{height:100dvh;min-height:100dvh}
 .legend{bottom:70px}
 }
     </style>
+    <!-- Vercel Analytics -->
+    <script defer src="/_vercel/insights/script.js"></script>
+    <!-- Vercel Speed Insights -->
+    <script defer src="/_vercel/speed-insights/script.js"></script>
+    <!-- Self-hosted visit tracker -->
+    <script defer>
+    (function(){fetch('/api/visit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({page:location.pathname,ref:document.referrer,ts:Date.now()})}).catch(function(){})})();
+    </script>
 </head>
 <body>
 <div id="root"></div>
