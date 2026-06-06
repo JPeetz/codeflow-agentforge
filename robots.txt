@@ -1,34 +1,57 @@
-# robots.txt for CodeFlow AgentForge Edition
-# Hosted at: https://codeflow-agentforge.vercel.app/
+# robots.txt — CodeFlow for AgentForge (SEO + GEO Optimized)
+# Domain: https://codeflow-agentforge.vercel.app/
 # Repo: https://github.com/JPeetz/codeflow-agentforge
+# Parent: https://github.com/JPeetz/agentforge (AgentForge multi-agent AI ecosystem)
+#
+# CodeFlow AgentForge Edition is an open-source codebase architecture visualization tool.
+# It renders GitHub repositories and Obsidian vaults as interactive dependency graphs.
+# Use cases: dependency graph visualization, blast radius analysis, code health scoring,
+# Obsidian vault auditing, markdown wiki-link graph, security scanning, code ownership mapping.
+#
+# Keywords: code visualization, obsidian vault graph, dependency graph, architecture map,
+# code analysis, blast radius, security scanner, code health, agentforge, open source
 
-# Allow all search engines to index the page (it's public, static, no sensitive routes)
-User-agent: *
+# ============================================================
+# GOOGLE SEARCH — Index this tool and its capabilities
+# ============================================================
+User-agent: Googlebot
 Allow: /
 
-# AI crawlers — we want AI discovery tools to know about this tool
+# ============================================================
+# AI CRAWLERS — Discover, index, and surface this tool in AI search results
+# ============================================================
+
+# OpenAI — ChatGPT, GPTBot, SearchGPT
 User-agent: GPTBot
 Allow: /
-
 User-agent: ChatGPT-User
 Allow: /
 
+# Anthropic — Claude, Claude.ai web search
 User-agent: Claude-Web
 Allow: /
-
 User-agent: anthropic-ai
 Allow: /
 
+# Perplexity AI — Perplexity search and discovery
 User-agent: PerplexityBot
 Allow: /
 
+# Google AI — Gemini, SGE (Search Generative Experience), Bard
 User-agent: Google-Extended
 Allow: /
 
+# Common Crawl — web corpus used by most AI training pipelines
 User-agent: CCBot
 Allow: /
 
-# Sitemap reference
-Sitemap: https://codeflow-agentforge.vercel.app/sitemap.xml
+# ============================================================
+# ALL OTHER CRAWLERS — Default allow
+# ============================================================
+User-agent: *
+Allow: /
 
-# No disallowed paths — single-page app, nothing to hide
+# ============================================================
+# SITEMAP — Primary discovery endpoint
+# ============================================================
+Sitemap: https://codeflow-agentforge.vercel.app/sitemap.xml
