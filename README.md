@@ -450,4 +450,8 @@ MIT License — use it however you want.
 
 *Stop guessing. Start seeing.*
 
+---
+
+*Part of the [AgentForge Ecosystem](https://github.com/JPeetz/agentforge)*
+
 </div>
