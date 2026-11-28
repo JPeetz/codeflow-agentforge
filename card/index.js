@@ -21,6 +21,20 @@ function log(msg) {
   process.stdout.write('[codeflow-card] ' + msg + '\n');
 }
 
+// SECURITY: resolve an input path, clamping it to stay INSIDE the checkout.
+// Composed actions can't fully control their own `output`/`state` inputs, so a
+// malicious value (`../../etc/...`, absolute path) must not write outside the
+// workspace. Returns the safe absolute path or throws if the value escapes.
+function resolveInside(repoRoot, input) {
+  const abs = path.resolve(repoRoot, String(input || ''));
+  const root = path.resolve(repoRoot);
+  const isInside = abs === root || abs.startsWith(root + path.sep);
+  if (!isInside) {
+    throw new Error('path escapes the checkout: ' + input);
+  }
+  return abs;
+}
+
 function loadEvent() {
   const eventPath = process.env.GITHUB_EVENT_PATH;
   if (!eventPath || !fs.existsSync(eventPath)) return null;
@@ -76,7 +90,7 @@ async function run() {
   const snapshot = snapshotFromAnalysis(data, { calcBlast, calcHealth }, ctx);
   log('grade=' + (snapshot.grade || '?') + ' score=' + (snapshot.score == null ? '?' : snapshot.score));
 
-  const stateAbs = path.resolve(repoRoot, inputs.state);
+  const stateAbs = resolveInside(repoRoot, inputs.state);
   const state = readState(stateAbs);
   const previous = state.runs.length > 0 ? state.runs[state.runs.length - 1] : null;
 
@@ -95,7 +109,7 @@ async function run() {
     sha: sha,
     pin: inputs.pin,
   });
-  const outAbs = path.resolve(repoRoot, inputs.output);
+  const outAbs = resolveInside(repoRoot, inputs.output);
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
   fs.writeFileSync(outAbs, svg);
   log('wrote card → ' + path.relative(repoRoot, outAbs));
@@ -155,7 +169,13 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  process.stderr.write('[codeflow-card] error: ' + (err.stack || err.message || err) + '\n');
-  process.exit(1);
-});
+// Only auto-run when invoked as a script (GitHub Actions `node index.js`).
+// Guarded so the module can be required by tests without triggering a run.
+if (require.main === module) {
+  run().catch((err) => {
+    process.stderr.write('[codeflow-card] error: ' + (err.stack || err.message || err) + '\n');
+    process.exit(1);
+  });
+}
+
+module.exports = { resolveInside };

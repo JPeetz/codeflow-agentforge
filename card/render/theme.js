@@ -47,10 +47,45 @@ const ACCENT_PRESETS = {
   red:    { dark: '#fca5a5', light: '#dc2626' },
 };
 
+// SECURITY: allowlist for the `accent` input. It is interpolated directly into
+// SVG `fill=""` attributes and the auto-theme <style> block, so anything beyond
+// a well-formed CSS color value would inject markup/style and tamper with the
+// SVG rendered on a public README. Accepted: named presets (above), hex colors,
+// rgb()/rgba()/hsl()/hsla()/oklch() with the safe character set, and the CSS
+// wide keywords. Everything else is treated as an injection attempt and dropped.
+const HEX_RE = /^#[\da-fA-F]{3,8}$/;
+const FUNC_RE = /^(rgba?|hsla?|oklch|oklab|hwb|lab|lch)\(\s*[\d\w%.,\s/-]+\)$/;
+const KEYWORD_RE = /^(currentcolor|transparent|inherit|initial|revert|unset)$/i;
+
+function isValidAccent(value) {
+  if (!value) return false;
+  const s = String(value).trim();
+  if (s.length > 64) return false;               // cap length; no payload fits
+  if (s.startsWith('#')) return HEX_RE.test(s);  // hex only when prefixed with #
+  if (/^[A-Za-z]/.test(s) && !FUNC_RE.test(s)) return KEYWORD_RE.test(s); // keywords
+  return FUNC_RE.test(s);                        // css color functions
+}
+
+function sanitizeAccent(value) {
+  const preset = ACCENT_PRESETS[String(value).toLowerCase()];
+  if (preset) return preset;
+  return isValidAccent(value) ? value : null;
+}
+
+function resolveAccent(value, mode) {
+  if (!value) return null;
+  const safe = sanitizeAccent(value);
+  if (!safe) return null;                        // invalid/abusive accent -> use theme default
+  if (safe.dark) return safe[mode] || safe.dark;
+  return safe;
+}
+
+// SECURITY-guarded alpha helper: only ever called after the accent has passed
+// sanitization, so input is a clean #RGB/#RRGGBB/#RRGGBBAA hex. Refuses anything
+// that isn't a hex string (defense-in-depth against future misuse).
 function withAlpha(hex, alpha) {
-  // Takes a #RRGGBB hex and returns rgba(r,g,b,a). Supports #RGB shorthand.
-  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex);
-  if (!m) return hex;
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(String(hex || ''));
+  if (!m) return '';
   let r, g, b;
   if (m[1].length === 3) {
     r = parseInt(m[1][0] + m[1][0], 16);
@@ -62,13 +97,6 @@ function withAlpha(hex, alpha) {
     b = parseInt(m[1].slice(4, 6), 16);
   }
   return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
-}
-
-function resolveAccent(value, mode) {
-  if (!value) return null;
-  const preset = ACCENT_PRESETS[String(value).toLowerCase()];
-  if (preset) return preset[mode] || preset.dark;
-  return value; // assume CSS color
 }
 
 function getTheme(name, opts) {
@@ -127,4 +155,4 @@ function getAutoTheme(opts) {
   return refs;
 }
 
-module.exports = { getTheme, DARK, LIGHT, ACCENT_PRESETS };
+module.exports = { getTheme, DARK, LIGHT, ACCENT_PRESETS, sanitizeAccent, isValidAccent };
