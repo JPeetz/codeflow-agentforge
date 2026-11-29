@@ -1490,8 +1490,15 @@ const Parser={
             if(!scanContent)return;
             var lines=scanContent.split('\n');
             lines.forEach(function(line,idx){
-                if(line.match(/(?:password|passwd|pwd|secret|api_key|apikey|token|auth)\s*[=:]\s*['"][^'"]{4,}['"]/i)&&!line.includes('process.env')&&!line.includes('config.')){
-                    issues.push({severity:'high',title:'Hardcoded Secret',file:f.name,path:f.path,line:idx+1,desc:'Credentials should never be hardcoded. Use environment variables or a secrets manager.',code:line.trim().substring(0,80)});
+                var isEnvRef=line.includes('process.env')||line.includes('config.')||line.includes('os.environ')||line.includes('getenv');
+                // Direct assignment of a literal value to a secret-named key.
+                var inlineSecret=/(?:password|passwd|pwd|secret|api_key|apikey|token|auth|access_key|private_key)\s*[=:]\s*['"][^'"]{4,}['"]/i;
+                // Secret MATERIAL without a named key: private keys, cloud creds, generic high-entropy tokens.
+                var privKey=/-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/;
+                var cloudTok=/\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|npm_[A-Za-z0-9]{36}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b/;
+                var highEntropy=/[=:]\s*['"][A-Za-z0-9+/]{32,64}['"]/;
+                if((inlineSecret.test(line)||privKey.test(line)||cloudTok.test(line)||highEntropy.test(line))&&!isEnvRef){
+                    issues.push({severity:'high',title:'Hardcoded Secret',file:f.name,path:f.path,line:idx+1,desc:'Credentials/private keys should never be hardcoded. Use environment variables or a secrets manager.',code:line.trim().substring(0,80)});
                 }
             });
             if(scanContent.match(/query\s*\(\s*['"`][^'"`]*\s*\+/)||scanContent.match(/execute\s*\(\s*['"`][^'"`]*\$\{/)||scanContent.match(/\$\{.*\}.*(?:SELECT|INSERT|UPDATE|DELETE)/i)){
