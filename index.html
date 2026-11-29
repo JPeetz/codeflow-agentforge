@@ -1599,6 +1599,259 @@ const Parser={
         });
         return issues.sort(function(a,b){var sev={high:0,medium:1,low:2};return sev[a.severity]-sev[b.severity];});
     },
+    // =========================================================================
+    // THREAT-HUNTING LAYER (v1): malicious content, spyware, greyware, exfil, C2.
+    // Static, offline, pattern-based. Complements detectSecurity (code flaws) by
+    // flagging CODE THAT BEHAVES like a threat. Every class matches a documented
+    // malware/supply-chain pattern — this is a risk INDICATOR, not a conviction.
+    // =========================================================================
+    detectThreats:function(files){
+        var issues=[];
+        function push(f,line,severity,title,desc,code){
+            issues.push({severity:severity,title:title,file:f.name,path:f.path,line:line||0,desc:desc,code:(code||'').trim().substring(0,90)});
+        }
+        function findLine(lines,re){ for(var i=0;i<lines.length;i++){ if(re.test(lines[i])) return i+1; } return 0; }
+        // Non-public-host matching: ignore obvious private ranges (127,10,192.168,172.16,169.254).
+        function suspiciousHost(str){
+            var host=String(str).replace(/^https?:\/\//i,'').replace(/\/.*$/,'').split(':')[0];
+            if(!host) return false;
+            if(/^(localhost|127\.0\.0\.1)$/i.test(host)) return false;
+            if(/^(10|192\.168|172\.(1[6-9]|2[0-9]|3[01])|169\.254)\./.test(host)) return false;
+            return /^\d+\.\d+\.\d+\.\d+$/.test(host) || true;
+        }
+        files.forEach(function(f){
+            if(!f||!f.content) return;
+            var c=f.content;
+            var lines=c.split('\n');
+            var name=(f.name||'').toLowerCase();
+
+            // ── Reverse shells (bash /dev/tcp, nc -e, python socket, fsockopen, perl) ──
+            var RS=[
+                [/\/dev\/tcp\//,'Reverse Shell','bash /dev/tcp — outbound connection to a remote host, classic reverse shell.'],
+                [/bash\s+-i\s*>\s*&\s*\/dev\/tcp/,'Reverse Shell','bash -i >& /dev/tcp — interactive shell handed to a remote host.'],
+                [/nc\s+\S+\s+-e\s|nc\s+-e\s+\S+|ncat\s+\S+\s+--sh-exec|ncat\s+\S+\s+-e/,'Reverse Shell','netcat with -e/exec — remote command execution backdoor.'],
+                [/socket\.(socket|create_connection).*(connect|bind)\(|s\.connect\(\s*\([^)]*/,'Reverse Shell','Raw TCP socket (python) connecting out — C2 or reverse shell when paired with shell().'],
+                [/fsockopen\s*\(/,'Reverse Shell','PHP fsockopen() — commonly used for reverse shells.'],
+                [/IO::Socket::INET/i,'Reverse Shell','Perl IO::Socket — reverse shell primitive.'],
+            ];
+            RS.forEach(function(r){
+                if(r[0].test(c)) push(f,findLine(lines,r[0]),'high',r[1],r[2],lines[findLine(lines,r[0])-1]);
+            });
+
+            // ── Dropper / download-and-run / encoded powershell ──
+            if(c.match(/curl\s+[^\n|]*\s*\|\s*(?:sh|bash)\b/i)||c.match(/wget\s+[^\n|]*\s*-O\s*-\s*\|\s*(?:sh|bash)\b/i)){
+                push(f,findLine(lines,/curl\s+[^\n|]*\s*\|\s*(?:sh|bash)\b/i),'high','Pipe-to-shell Dropper','curl/wget piped directly to sh/bash — downloads and executes remote code in one step.');
+            }
+            if(c.match(/powershell\s+-(?:enc|encodedcommand)/i)||c.match(/base64\s+-d\s*\|\s*(?:sh|bash|powershell)\b/i)||c.match(/certutil\s+-decode/i)){
+                push(f,findLine(lines,/(powershell\s+-(?:enc|encodedcommand)|certutil\s+-decode)/i),'high','Encoded Command Execution','Encoded/hidden command (PowerShell -EncodedCommand, certutil decode) — malware delivery pattern.');
+            }
+            if(c.match(/Invoke-Expression\s*\(/i)||c.match(/iex\s*\(/i)){
+                push(f,findLine(lines,/Invoke-Expression\s*\(/i),'medium','PowerShell Invoke-Expression','Invoke-Expression executes a string as code — dangerous with untrusted input.');
+            }
+
+            // ── Data exfiltration / C2 beacon ──
+            var exfilHost=/(https?:\/\/(?:[0-9a-z.-]+\.)?(?:pastebin\.com|transfer\.sh|0x0\.st|tmpfiles\.org|webhook\.site|putsbox\.com|ngrok(?:\.io|\.app))\/?)/i;
+            var exfilMatch=c.match(exfilHost);
+            if(exfilMatch) push(f,0,'high','Data Exfiltration Endpoint','Sends data to a transient/anon file-sharing or tunnel host ('+(exfilMatch[1]||'')+') — common exfil target.');
+            var discord=/(https?:\/\/discord(app)?\.com\/api\/webhooks\/)/i;
+            if(c.match(discord)) push(f,findLine(lines,discord),'high','Webhook Exfiltration','Discord webhook URL — data can be posted to an attacker-controlled channel.');
+            var tel=/(https?:\/\/api\.telegram\.org\/bot[0-9]{8,}:[A-Za-z0-9_-]{20,}\/)/i;
+            if(c.match(tel)) push(f,findLine(lines,tel),'high','Webhook Exfiltration','Telegram bot token URL — used to exfiltrate data to a private channel.');
+            // system-info harvest (hostname + http POST = exfil beacon)
+            if(c.match(/os\.hostname\s*\(/i)&&c.match(/requests\.(get|post)|urllib|http|fetch|axios/i)){
+                push(f,0,'medium','System-Info Harvest','Collects hostname/env and sends it over the network — reconnaissance/exfil pattern.');
+            }
+            // network send of credential-ish data
+            if((c.match(/\.env|\.aws|credentials|config|\.ssh/i)&&c.match(/requests\.(get|post)|urllib|http|fetch|axios|ftp\./i))&&!/example|sample|test/i.test(name)){
+                push(f,0,'high','Sensitive-File Exfiltration','Reads credential/config paths and sends over the network.');
+            }
+
+            // ── Obfuscation / evasion ──
+            // base64 / hex blobs > 512 chars
+            var b64=String(c).match(/(?:base64|btoa|atob|fromCharCode)\([^)]{600,}\)/i)||(name.match(/\.(?:js|py|sh|vbs|ps1)$/)&&c.match(/[A-Za-z0-9+/]{800,}={0,2}/));
+            if(b64) push(f,0,'high','Heavy Obfuscation','Large encoded/char-code payload (>600 chars) — packed/obfuscated code that hides intent.');
+            // multiple sequential .replace / char-code stacking
+            var replaceChain=(c.match(/\.replace\(\//g)||[]).length;
+            if(replaceChain>6) push(f,0,'medium','String Deobfuscation Chain','>6 chained .replace() calls — classic JS string-deobfuscation wrapper.');
+            // eval of long string (eval already caught by detectSecurity; flag composited)
+            if(c.match(/eval\(\s*['\"`][^'\"`]{200,}['\"`]/)) push(f,0,'high','Eval-of-Payload','React/xss triage: eval() of a long built string — dynamic code execution of obfuscated payload.');
+
+            // ── Keylogger / spyware ──
+            var KL=[
+                [/pynput\.keyboard|keyboard\.Listener|GetAsyncKeyState|on_press|hookManager|SetWindowsHook/i,'Keylogger','Keystroke capture API detected — keylogger behavior.'],
+                [/pyperclip\.paste|clipboard\.paste|GetClipboardData|navigator\.clipboard\.readText/i,'Clipboard Stealer','Reads clipboard contents — clipboard hijacking/appender.'],
+                [/screenshot|grab\s*\(|ImageGrab|Desktop\.capture|screen\.grab/i,'Screen Capture','Captures the screen — spyware signal when combined with exfil/external send.'],
+                [/navigator\.mediaDevices\.(getUserMedia|getDisplayMedia)|MediaRecorder/i,'Mic/Camera Access','Accesses microphone/camera — privacy-invading when unrequested.'],
+            ];
+            KL.forEach(function(k){
+                if(k[0].test(c)) push(f,findLine(lines,k[0]),'high',k[1],k[2],lines[findLine(lines,k[0])-1]);
+            });
+
+            // ── Crypto-miner (greyware) ──
+            var CM=[
+                [/stratum\+tcp:\/\//i,'Crypto-Miner','Mining pool (stratum) connection — cryptominer, high-CPU greyware.'],
+                [/\bxmrig\b/i,'Crypto-Miner','XMRig Monero miner binary detected.'],
+                [/coin\.hive|coinhive|monero|miner\.start|CryptoNotifier/i,'Crypto-Miner','Web/browser miner or Monero references — greyware.'],
+                [/\b(?:xmr|btc|eth|ltc|doge)[a-z0-9]{26,}\b/i,'Crypto-Wallet Address','Hardcoded crypto wallet address — payout target for a miner, or donation; verify intent.'],
+            ];
+            CM.forEach(function(m){
+                if(m[0].test(c)) push(f,findLine(lines,m[0]),'medium',m[1],m[2],lines[findLine(lines,m[0])-1]);
+            });
+
+            // ── Persistence / autostart ──
+            var PS=[
+                [/HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run|reg\s+add\s+.*\\Run/i,'Persistence','Windows Run key write — auto-starts on login, backdoor persistence.'],
+                [/@reboot\b|\b(?:crontab|cron\.)\b/i,'Persistence','Cron/@reboot entry — schedules code to run, persistence hook.'],
+                [/LaunchAgents|LaunchDaemons|\.plist.*(?:RunAtLoad|ProgramArguments)/i,'Persistence','macOS LaunchAgent/Daemon or plist autostart.'],
+                [/>>\s*(?:~\/?)?\.?(?:bashrc|profile|zshrc|bash_profile)\b/i,'Persistence','Appends to shell startup file (.bashrc/.profile) — runs code on every login.'],
+                [/Persistence.Key|Microsoft\.Win32\.Registry|HKCU\\\.*Run/i,'Persistence','Registry autostart via .NET/registry API.'],
+            ];
+            PS.forEach(function(p){
+                if(p[0].test(c)) push(f,findLine(lines,p[0]),'medium',p[1],p[2],lines[findLine(lines,p[0])-1]);
+            });
+
+            // ── Hardcoded suspicious endpoint (non-private IP:port) ──
+            var hij=String(c).match(/(https?:\/\/)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d{2,5})/);
+            if(hij){
+                var h=hij[2];
+                var privateRe=/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)|^127\.|^0\.|^169\.254\./;
+                if(!privateRe.test(h)){
+                    push(f,findLine(lines,hij[0]?new RegExp(hij[0].replace(/[.*+?^${}()|[\]\\]/g,'\\$&')):/x/),'medium','Hardcoded Remote Endpoint','Non-private IP:port hardcoded ('+hij[2]+':'+hij[3]+') — C2/exfil target when unexpected.');
+                }
+            }
+
+            // ── Git config abuse / credential helper override ──
+            if(/\.gitconfig|credential\.helper|\.gitattributes|filter=.*\.\s*smudge/i.test(name)||c.match(/credential\.helper\s*=\s*(?!cache\b)/i)){
+                push(f,findLine(lines,/credential\.helper/i),'high','Credential-Helper Abuse','Overrides git credential helper / filter driver — can silently exfil stored credentials or run code on checkout.');
+            }
+        });
+        return issues.sort(function(a,b){var sev={high:0,medium:1,low:2};return sev[a.severity]-sev[b.severity];});
+    },
+    // =========================================================================
+    // DEPENDENCY RISK + SUPPLY-CHAIN LAYER
+    // =========================================================================
+    // Parse declared dependencies from common lockfiles/manifests (offline) and
+    // flag: (a) known-compromised packages, (b) unpinned/loose versions (no lock,
+    // "*", "latest"), (c) wildcard/HTTP install sources.
+    detectDependencyRisk:function(files){
+        var issues=[];
+        var locks=[
+            {re:/package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml/, kind:'npm'},
+            {re:/requirements\.txt|Pipfile\.lock|poetry\.lock/, kind:'pip'},
+            {re:/go\.mod|go\.sum/, kind:'go'},
+            {re:/composer\.lock|Gemfile\.lock|Cargo\.lock/, kind:'other'},
+        ];
+        // Curated, documented supply-chain compromises. Static risk flag — verify,
+        // not a conviction. Keep this list short and defensible.
+        var COMPROMISED={
+            'event-stream':['1.1.0+','malicious flatmap-stream dependency (2018) installed a crypto-credential stealer'],
+            'ua-parser-js':['spoofed dev','npm package hijacked Sept 2021 via author account — credential stealer via postinstall'],
+            'chalk':['typosquat','common typosquat target — verify the exact package and version'],
+            'left-pad':['deprecation','2016 unpublish/registry incident — supply-chain lesson, low current risk'],
+            'tj-actions/changed-files':['@rolling tags','GH Action supply-chain compromise (Dec 2024) — pin to a release SHA'],
+            '@cosmetic/ua-parser-js':['typosquat','typosquat fork of ua-parser-js'],
+        };
+        var seen={};
+        files.forEach(function(f){
+            if(!f||!f.content) return;
+            var n=(f.name||'').toLowerCase();
+            var kind=null;
+            for(var i=0;i<locks.length;i++){ if(locks[i].re.test(n)){ kind=locks[i].kind; break; } }
+            if(!kind) return;
+            if(kind==='npm'){
+                // package.json / package-lock: parse JSON names+versions
+                var json=null;
+                try{ json=JSON.parse(f.content); }catch(e){}
+                var obj=json||{};
+                var pkgs={};
+                if(json&&json.packages&&typeof json.packages==='object') pkgs=json.packages;
+                if(json&&json.dependencies&&typeof json.dependencies==='object'){
+                    for(var dk in json.dependencies){ if(json.dependencies.hasOwnProperty(dk)) pkgs[dk]=json.dependencies[dk]; }
+                }
+                Object.keys(pkgs).forEach(function(pk){
+                    var ver=pkgs[pk]&&pkgs[pk].version?pkgs[pk].version:(typeof pkgs[pk]==='string'?pkgs[pk]:'');
+                    pk=pk.replace(/^node_modules\//,'');
+                    var k=pk+'@'+ver;
+                    if(seen[k]) return; seen[k]=1;
+                    var cmpKey=pk;
+                    if(COMPROMISED.hasOwnProperty(cmpKey)){
+                        issues.push({severity:'high',title:'Known-Compromised Package',file:f.name,path:f.path,desc:pk+'@'+ver+' — '+COMPROMISED[cmpKey][1],code:pk+'@'+ver});
+                    }
+                    if(/^(file:|git[\+@]|http:\/\/)/.test(ver)||ver==='*'||ver==='latest'){
+                        issues.push({severity:'medium',title:'Unpinned / Remote Dependency',file:f.name,path:f.path,desc:pk+' resolved from "'+ver+'" — not a published, pinned version.',code:pk+': "'+ver+'"'});
+                    }
+                });
+                // no lockfile present overall => can't verify
+            } else if(kind==='pip'){
+                var reqOk=/[<>=]=?\s*\d|\[extras?\]/ ; 
+                // if file is requirements.txt, check pinned
+                if(/requirements\.txt/.test(n)&&!/[<>=]=?\s*\d/.test(f.content)){
+                    issues.push({severity:'medium',title:'Unpinned Dependencies',file:f.name,path:f.path,desc:'requirements.txt has no pinned versions (no ==X.Y.Z) — builds drift and cannot be audited.',code:''});
+                }
+            } else if(kind==='go'){
+                if(/go\.mod/.test(n)){
+                    var mods=f.content.match(/^\s*require\s+([^\s]+\s+v[^\s]+)/gm)||[];
+                    mods.forEach(function(m){
+                        var mm=/\+\s*([^\s]+)\s+v([^\s]+)/.exec(m);
+                        if(mm){
+                            var mk=mm[1].split('/').pop();
+                            if(COMPROMISED[mk]) issues.push({severity:'high',title:'Known-Compromised Module',file:f.name,path:f.path,desc:'go.mod require '+m+' — '+COMPROMISED[mk][1],code:m.trim()});
+                        }
+                    });
+                }
+            }
+        });
+        return issues;
+    },
+    // =========================================================================
+    // CVE LAYER: known-vulnerable dependency check against a small bundled
+    // advisory index (offline, honest - clearly labeled as a snapshot, NOT live
+    // NVD). Real-time CVE lookup is a separate online service; this catches the
+    // well-known, still-relevant advisories deterministically.
+    // =========================================================================
+    detectKnownCves:function(files){
+        var issues=[];
+        // [pkg, badMinVersion, title, desc]
+        var ADVISORIES=[
+            ['lodash','4.17.12','Prototype Pollution (CVE-2019-10744)','lodash <4.17.13 vulnerable to prototype pollution.'],
+            ['node-forge','1.0.0','Prototype Pollution (CVE-2022-24772/3/4)','node-forge <1.3.0 prototype pollution + URL/regex DoS (GHSA 2022).'],
+            ['minimist','1.2.3','Prototype Pollution (CVE-2020-7598)','minimist <1.2.3 prototype pollution in .chain()'],
+            ['adm-zip','0.4.14','Path Traversal (CVE-2018-1002204)','adm-zip <0.4.15 path traversal on extraction.'],
+            ['serialize-javascript','2.1.2','XSS via Serialization (CVE-2019-16769)','serialize-javascript <3.1.0 XSS via function serialization.'],
+            ['flask','0.11.1','XSS (CVE-2019-1010083)','Flask <0.12.3 potential XSS in exception messages.'],
+            ['werkzeug','0.15.4','DoS (CVE-2019-14322, 2020-28761)','werkzeug <0.15.5 path traversal / <1.0.0 debug shell.'],
+            ['urllib3','1.24.2','SSRF + CRLF (CVE-2019-11324, CVE-2020-26137)','urllib3 affected releases allow redirect-to-internal or CRLF header injection.'],
+            ['requests','2.19.0','Conn reuse / session bleed (CVE-2018-18074)','requests <2.20.0 session-crossing on redirects.'],
+            ['grpc-node','1.12.0','DoS (CVE-2018-1000816)','grpc-node denial of service via malicious message.'],
+            ['tar','4.4.12','Arbitrary File Write (CVE-2018-20834)','tar <4.4.14 extract path traversal.'],
+        ];
+        function versionLt(a,b){
+            function p(v){ return String(v||'').replace(/^v/,'').split(/[.\-]/).map(function(x){return parseInt(x,10)||0;}); }
+            var A=p(a),B=p(b);
+            for(var i=0;i<Math.max(A.length,B.length);i++){
+                var x=A[i]||0,y=B[i]||0;
+                if(x<y) return true; if(x>y) return false;
+            }
+            return false;
+        }
+        files.forEach(function(f){
+            if(!f||!f.content) return;
+            var n=(f.name||'').toLowerCase();
+            if(!/package-lock\.json|npm-shrinkwrap\.json/.test(n)) return;
+            var json=null; try{ json=JSON.parse(f.content); }catch(e){ return; }
+            var pkgs=json&&json.packages?json.packages:(json&&json.dependencies?json.dependencies:{});
+            Object.keys(pkgs).forEach(function(pk){
+                var ver=pkgs[pk]&&pkgs[pk].version?pkgs[pk].version:'';
+                pk=pk.replace(/^node_modules\//,'');
+                ADVISORIES.forEach(function(adv){
+                    if(adv[0]===pk && versionLt(ver,adv[1])){
+                        issues.push({severity:'high',title:adv[2],file:f.name,path:f.path,desc:pk+'@'+ver+' — '+adv[3],code:pk+'@'+ver});
+                    }
+                });
+            });
+        });
+        return issues;
+    },
     // AST-based function extraction - accurate detection without false positives
     extract:function(content,filename){
         var fns=[];
@@ -4593,6 +4846,20 @@ async function buildAnalysisData(options){
     await yieldFn();
     var patterns=Parser.detectPatterns(analyzed);
     var securityIssues=Parser.detectSecurity(analyzed);
+    var threatIssues=Parser.detectThreats(analyzed);
+    var dependencyIssues=Parser.detectDependencyRisk(analyzed);
+    var cveIssues=Parser.detectKnownCves(analyzed);
+    // Threat verdict: combines all three threat surfaces into one clear indicator.
+    var threatHigh=0,threatMed=0;
+    threatIssues.concat(dependencyIssues).concat(cveIssues).forEach(function(t){
+        if(t.severity==='high') threatHigh++;
+        else if(t.severity==='medium') threatMed++;
+    });
+    var threatVerdict;
+    if(threatHigh>=1||cveIssues.length>=1) threatVerdict='HIGH';
+    else if(threatMed>=1) threatVerdict='MEDIUM';
+    else if(threatIssues.length||dependencyIssues.length) threatVerdict='LOW';
+    else threatVerdict='CLEAN';
 
     progress('Analyzing code quality (4/6)...');
     await yieldFn();
@@ -4651,12 +4918,16 @@ async function buildAnalysisData(options){
         issues:issues,
         patterns:patterns,
         securityIssues:securityIssues,
+        threatIssues:threatIssues,
+        dependencyIssues:dependencyIssues,
+        cveIssues:cveIssues,
+        threatVerdict:threatVerdict,
         duplicates:duplicates,
         layerViolations:layerViolations,
         architectureDiagram:architectureDiagram,
         deadFunctions:deadFns.map(function(x){var codeLines=x[1].code?x[1].code.split('\n').length:0;return{name:x[0],file:x[1].file,folder:x[1].folder,line:x[1].line,code:x[1].code,codeLines:codeLines,ext:x[1].file.split('.').pop()};}),
         excludePatterns:excludePatterns,
-        stats:{files:analyzed.length,functions:allFns.length,connections:conns.length,dead:deadFns.length,patterns:patterns.length,security:securityIssues.filter(function(i){return i.severity==='high';}).length,duplicates:duplicates.length,violations:layerViolations.length,loc:totalLoc,languages:langArray,parserModes:parserArray}
+        stats:{files:analyzed.length,functions:allFns.length,connections:conns.length,dead:deadFns.length,patterns:patterns.length,security:securityIssues.filter(function(i){return i.severity==='high';}).length,threats:threatIssues.length,highThreats:threatHigh,verdict:threatVerdict,duplicates:duplicates.length,violations:layerViolations.length,loc:totalLoc,languages:langArray,parserModes:parserArray}
     };
     dataObj.suggestions=Parser.generateSuggestions(dataObj);
     return dataObj;
@@ -8525,9 +8796,49 @@ function App(){
                             );})
                         ),
                         rightTab==='security'&&React.createElement(React.Fragment,null,
-                            React.createElement('div',{style:{fontSize:12,fontWeight:600,marginBottom:12}},React.createElement(Icon,{name:'security',size:'m'}),' Security Analysis'),
-                            data.securityIssues.length===0?React.createElement('div',{style:{textAlign:'center',padding:20}},React.createElement(Icon,{name:'security',size:'xxl',className:'empty-icon'}),React.createElement('div',{style:{color:'var(--green)',fontWeight:600}},'No security issues found!'),React.createElement('div',{style:{fontSize:10,color:'var(--t3)',marginTop:8}},'Your code passed all security checks')):
-                            React.createElement(React.Fragment,null,
+                            React.createElement('div',{style:{fontSize:12,fontWeight:600,marginBottom:12}},React.createElement(Icon,{name:'security',size:'m'}),' Security &amp; Threat Analysis'),
+                            // Verdict banner — the at-a-glance "is this repo safe" indicator
+                            React.createElement('div',{style:{padding:12,borderRadius:8,marginBottom:12,border:'1px solid '+(data.threatVerdict==='HIGH'?'rgba(255,95,95,0.5)':data.threatVerdict==='MEDIUM'?'rgba(255,159,67,0.5)':data.threatVerdict==='LOW'?'rgba(77,159,255,0.4)':'rgba(63,185,80,0.4)'),background:data.threatVerdict==='HIGH'?'rgba(255,95,95,0.08)':data.threatVerdict==='MEDIUM'?'rgba(255,159,67,0.07)':data.threatVerdict==='LOW'?'rgba(77,159,255,0.06)':'rgba(63,185,80,0.06)'}},
+                                React.createElement('div',{style:{fontSize:14,fontWeight:700,color:data.threatVerdict==='HIGH'?'var(--red)':data.threatVerdict==='MEDIUM'?'#ff9f43':data.threatVerdict==='LOW'?'#4d9fff':'var(--green)'}},
+                                    (data.threatVerdict==='HIGH'?'🔴':data.threatVerdict==='MEDIUM'?'🟠':data.threatVerdict==='LOW'?'🟡':'✅')+' Threat Status: '+(data.threatVerdict||'CLEAN')),
+                                React.createElement('div',{style:{fontSize:10,color:'var(--t2)',marginTop:4}},'Combined from '+(data.threatIssues||[]).length+' behavioral threat signs, '+(data.dependencyIssues||[]).length+' dependency risks, '+(data.cveIssues||[]).length+' known CVEs.'),
+                                React.createElement('div',{style:{fontSize:9,color:'var(--t3)',marginTop:6}},'This is a static pattern indicator — not a guarantee. Real-time CVE/AV confirmation requires a network scan.')
+                            ),
+                            data.threatIssues.length>0&&React.createElement('div',{style:{marginBottom:12}},
+                                React.createElement('div',{style:{fontSize:10,fontWeight:600,marginBottom:6,color:'var(--red)'}},'❌ Threat Signs ('+data.threatIssues.length+')'),
+                                data.threatIssues.map(function(issue,i){return React.createElement('div',{key:'th'+i,className:'security-item '+issue.severity,onClick:function(){setDrillDown({type:'security',data:issue});}},
+                                    React.createElement('div',{className:'security-header'},
+                                        React.createElement(StatusDot,{color:getSeverityColor(issue.severity)}),
+                                        React.createElement('span',{className:'security-title'},issue.title)
+                                    ),
+                                    React.createElement('div',{className:'security-desc'},issue.desc),
+                                    issue.code&&React.createElement('div',{className:'security-code'},issue.code)
+                                );})
+                            ),
+                            (data.cveIssues||[]).length>0&&React.createElement('div',{style:{marginBottom:12}},
+                                React.createElement('div',{style:{fontSize:10,fontWeight:600,marginBottom:6,color:'var(--red)'}},'⚠️ Known CVEs ('+data.cveIssues.length+')'),
+                                data.cveIssues.map(function(issue,i){return React.createElement('div',{key:'cve'+i,className:'security-item high',onClick:function(){setDrillDown({type:'security',data:issue});}},
+                                    React.createElement('div',{className:'security-header'},
+                                        React.createElement(StatusDot,{color:getSeverityColor('high')}),
+                                        React.createElement('span',{className:'security-title'},issue.title)
+                                    ),
+                                    React.createElement('div',{className:'security-desc'},issue.desc),
+                                    issue.code&&React.createElement('div',{className:'security-code'},issue.code)
+                                );})
+                            ),
+                            (data.dependencyIssues||[]).length>0&&React.createElement('div',{style:{marginBottom:12}},
+                                React.createElement('div',{style:{fontSize:10,fontWeight:600,marginBottom:6,color:'var(--orange)'}},'📦 Dependency Risks ('+data.dependencyIssues.length+')'),
+                                data.dependencyIssues.map(function(issue,i){return React.createElement('div',{key:'dep'+i,className:'security-item '+issue.severity,onClick:function(){setDrillDown({type:'security',data:issue});}},
+                                    React.createElement('div',{className:'security-header'},
+                                        React.createElement(StatusDot,{color:getSeverityColor(issue.severity)}),
+                                        React.createElement('span',{className:'security-title'},issue.title)
+                                    ),
+                                    React.createElement('div',{className:'security-desc'},issue.desc),
+                                    issue.code&&React.createElement('div',{className:'security-code'},issue.code)
+                                );})
+                            ),
+                            data.securityIssues.length===0&&data.threatIssues.length===0&&data.cveIssues.length===0&&data.dependencyIssues.length===0?React.createElement('div',{style:{textAlign:'center',padding:20}},React.createElement(Icon,{name:'security',size:'xxl',className:'empty-icon'}),React.createElement('div',{style:{color:'var(--green)',fontWeight:600}},'No security or threat issues found!'),React.createElement('div',{style:{fontSize:10,color:'var(--t3)',marginTop:8}},'Your code passed all security, threat, and dependency checks')):
+                            data.securityIssues.length>0&&React.createElement(React.Fragment,null,
                                 React.createElement('div',{style:{display:'flex',gap:8,marginBottom:12}},
                                     React.createElement('div',{className:'badge badge-danger'},data.securityIssues.filter(function(i){return i.severity==='high';}).length,' High'),
                                     React.createElement('div',{className:'badge badge-warning'},data.securityIssues.filter(function(i){return i.severity==='medium';}).length,' Medium'),

@@ -124,6 +124,8 @@ function snapshotFromAnalysis(data, helpers, ctx) {
     godObjects,
     avgCoupling: Math.round(avgCoupling * 10) / 10,
     securityIssues: stats.security || 0,
+    threatIssues: stats.threats || 0,
+    threatVerdict: stats.verdict || 'CLEAN',
     patterns: stats.patterns || 0,
     duplicates: stats.duplicates || 0,
     layerViolations: stats.violations || 0,

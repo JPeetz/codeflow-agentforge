@@ -45,6 +45,20 @@ function gradeArrow(curr, prev, theme) {
   return '';
 }
 
+// Threat verdict badge shown on the card's header line. Colors: CLEAN=green,
+// LOW=blue, MEDIUM=amber, HIGH=red. Emoji gives an at-a-glance "is this repo safe".
+function threatBadge(verdict) {
+  const v = String(verdict || 'CLEAN').toUpperCase();
+  const cfg = {
+    CLEAN:  { color: '#3fb950', icon: '✅', label: 'CLEAN' },
+    LOW:    { color: '#58a6ff', icon: '🟡', label: 'LOW RISK' },
+    MEDIUM: { color: '#d29922', icon: '🟠', label: 'MEDIUM RISK' },
+    HIGH:   { color: '#f85149', icon: '🔴', label: 'HIGH RISK' },
+  };
+  const c = cfg[v] || cfg.LOW;
+  return '<text x="10" y="16" font-size="9" font-weight="700" fill="' + c.color + '" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">' + c.icon + ' ' + c.label + '</text>';
+}
+
 function autoStyleBlock(theme) {
   // Define CSS variables on the SVG root with the dark palette by default
   // (matches GitHub's default rendering surface), then override with the light
@@ -145,7 +159,9 @@ function renderCompact(opts) {
   const colW = statsAreaW / stats.length;
 
   const headerY = 26;
+  const badge = threatBadge(opts.snapshot && opts.snapshot.threatVerdict);
   const header =
+    badge +
     '<text x="' + PAD + '" y="' + headerY + '" font-size="13" font-weight="600" fill="' + theme.text + '">' + escapeXml(repo) + '</text>' +
     (sha ? '<text x="' + (W - PAD) + '" y="' + headerY + '" text-anchor="end" font-size="10" fill="' + theme.textFaint + '" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">@' + escapeXml(sha) + '</text>' : '');
 
